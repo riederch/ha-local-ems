@@ -1,0 +1,110 @@
+name: Local EMS standalone tests
+
+on:
+  pull_request:
+    paths:
+      - "custom_components/local_ems/**"
+      - "tests/test_local_ems_*.py"
+      - "tests/test-local-ems-*.mjs"
+      - "tests/local_ems_ha_runtime.py"
+      - ".github/workflows/local-ems-tests.yml"
+  push:
+    paths:
+      - "custom_components/local_ems/**"
+      - "tests/**"
+      - ".github/workflows/local-ems-tests.yml"
+      - "hacs.json"
+      - "docs/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  core-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Compile integration files
+        run: python -m compileall -q custom_components/local_ems
+      - name: Run pure calculation tests
+        run: python -m unittest discover -s tests -p 'test_local_ems_*.py' -v
+
+  frontend-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Verify custom card JavaScript
+        run: |
+          node --check custom_components/local_ems/frontend/local-ems-flow-card.mjs
+          node --check custom_components/local_ems/frontend/pfcp-adapter.mjs
+          node --check custom_components/local_ems/frontend/vendor/power-flow-card-plus-v0.4.0-beta.1.mjs
+          node --check custom_components/local_ems/frontend/flow-model.mjs
+          node --check custom_components/local_ems/frontend/energy-preferences.mjs
+          node --check custom_components/local_ems/frontend/peak-gauge-model.mjs
+          node --check custom_components/local_ems/frontend/local-ems-peak-gauge-card.mjs
+      - name: Run energy-flow unit tests
+        run: node --test tests/test-local-ems-flow.mjs tests/test-local-ems-peak-gauge.mjs
+
+
+  ha-runtime:
+    name: Home Assistant 2026.12.1 source switch (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {label: b8-to-b9, source: c1b8d9ee58d83ec251cfc3730057ae3a3d6adad7, legacy: "1", seed: local_ems_legacy_seed.py}
+          - {label: b9-to-b9, source: dfb18e7c8a487aa0b668a44e7c5d7cfec3cd244e, legacy: "0", seed: local_ems_ha_runtime.py}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Retrieve exact original integration before source switch
+        uses: actions/checkout@v4
+        with:
+          repository: riederch/ha-apps
+          ref: ${{ matrix.source }}
+          path: original-source
+          persist-credentials: false
+      - name: Run real HA Recorder, entity and source-switch smoke test
+        shell: bash
+        env:
+          EMS_LEGACY_UPGRADE: ${{ matrix.legacy }}
+          SEED_SCRIPT: ${{ matrix.seed }}
+        run: |
+          set -euo pipefail
+          image=ghcr.io/home-assistant/home-assistant:2026.12.1
+          docker pull --platform linux/amd64 "$image"
+          fixture="$(mktemp -d "$RUNNER_TEMP/local-ems-ha.XXXXXX")"
+          trap 'rm -rf -- "$fixture"' EXIT
+          mkdir -p "$fixture/custom_components"
+          cp -a original-source/custom_components/local_ems "$fixture/custom_components/"
+          for stage in seed restore; do
+            if [[ "$stage" == restore ]]; then
+              # The previous container has stopped; preserve HA registry and Recorder.
+              rm -rf -- "$fixture/custom_components/local_ems"
+              cp -a custom_components/local_ems "$fixture/custom_components/"
+            fi
+            script=local_ems_ha_runtime.py
+            if [[ "$stage" == seed ]]; then script="$SEED_SCRIPT"; fi
+            docker run --rm --network none --cap-drop ALL \
+              --security-opt no-new-privileges \
+              --user "$(id -u):$(id -g)" -e HOME=/config -e EMS_LEGACY_UPGRADE \
+              --mount "type=bind,src=$fixture,dst=/config" \
+              --mount "type=bind,src=$PWD/tests/$script,dst=/runtime-test.py,readonly" \
+              --entrypoint python "$image" /runtime-test.py /config "$stage"
+          done
